@@ -1,0 +1,24 @@
+# Default deny: only the intended public release can be staged normally.
+/*
+!/.gitignore
+!/README.md
+!/requirements.txt
+!/model.py
+!/DATA/
+/DATA/*
+!/DATA/train.csv
+!/DATA/test.csv
+!/DATA/images/
+/DATA/images/*
+!/DATA/images/*.jpg
+
+# Local-only material, even when created inside an allowed directory.
+**/.env*
+**/.DS_Store
+**/__pycache__/
+**/*.pyc
+**/*.pt
+**/*.pth
+**/*.bin
+**/*.safetensors
+**/*.jsonl
