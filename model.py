@@ -325,6 +325,19 @@ class Task2Head(nn.Module):
         return (self.sentiment_classifier(shared), self.intensity_classifier(shared))
 
 
+def class_weights(labels: Tensor, num_classes: int, power: float) -> Tensor:
+    """Normalize inverse-frequency weights over classes present in the training split."""
+    counts = torch.bincount(labels.long().cpu(), minlength=num_classes).double()
+    if counts.numel() != num_classes or not labels.numel():
+        raise ValueError("Expected nonempty, zero-based training labels in range.")
+    present = counts > 0
+    weights = torch.zeros_like(counts)
+    inverse = counts.sum() / (present.sum() * counts[present])
+    weights[present] = inverse.pow(power)
+    weights[present] /= weights[present].mean()
+    return weights.float()
+
+
 class AMDN(nn.Module):
 
     def __init__(
@@ -406,6 +419,53 @@ class AMDN(nn.Module):
         else:
             self.task_head = Task2Head(fusion_dim=fusion_dim, dropout=dropout)
 
+        for name in ("metaphor", "sentiment", "intensity", "joint"):
+            self.register_buffer(f"{name}_weights", None, persistent=False)
+
+    def configure_loss(
+        self,
+        *,
+        class_weight_power: float,
+        label_smoothing: float,
+        focal_gamma: float,
+        metaphor_labels: Optional[Tensor] = None,
+        sentiment_labels: Optional[Tensor] = None,
+        intensity_labels: Optional[Tensor] = None,
+        task2_joint_loss_weight: Optional[float] = None,
+    ) -> None:
+        """Configure once from zero-based labels for the entire training split."""
+        if class_weight_power < 0 or focal_gamma < 0 or not 0 <= label_smoothing < 1:
+            raise ValueError("Invalid class weight power, focal gamma or label smoothing.")
+        device = next(self.task_head.parameters()).device
+        if self.task_type == "task1":
+            if metaphor_labels is None:
+                raise ValueError("Task 1 requires training metaphor labels.")
+            self.metaphor_weights = class_weights(metaphor_labels, 2, class_weight_power).to(device)
+        else:
+            if sentiment_labels is None or intensity_labels is None or sentiment_labels.shape != intensity_labels.shape:
+                raise ValueError("Task 2 requires paired training sentiment and intensity labels.")
+            if task2_joint_loss_weight is None or task2_joint_loss_weight < 0:
+                raise ValueError("Task 2 requires a nonnegative task2_joint_loss_weight.")
+            self.sentiment_weights = class_weights(sentiment_labels, 3, class_weight_power).to(device)
+            self.intensity_weights = class_weights(intensity_labels, 3, class_weight_power).to(device)
+            pairs = sentiment_labels.long() * 3 + intensity_labels.long()
+            self.joint_weights = class_weights(pairs, 9, class_weight_power).to(device)
+            self.task2_joint_loss_weight = task2_joint_loss_weight
+        self.label_smoothing = label_smoothing
+        self.focal_gamma = focal_gamma
+
+    def _focal_loss(self, logits: Tensor, labels: Tensor, weights: Optional[Tensor]) -> Tensor:
+        if weights is None:
+            raise RuntimeError("Call configure_loss with training labels before passing batch labels.")
+        labels = labels.long()
+        ce = F.cross_entropy(
+            logits, labels, weight=weights, label_smoothing=self.label_smoothing, reduction="none"
+        )
+        if self.focal_gamma == 0:
+            return ce.mean()
+        p_true = F.softmax(logits.float(), dim=-1).gather(1, labels[:, None]).squeeze(1)
+        return ((1.0 - p_true).pow(self.focal_gamma) * ce.float()).mean()
+
     def forward(
         self,
         pixel_values: Tensor,
@@ -463,8 +523,8 @@ class AMDN(nn.Module):
             metaphor_logits = self.task_head(fused_features)
             loss = None
             if metaphor_labels is not None:
-                classification_loss = F.cross_entropy(
-                    metaphor_logits, metaphor_labels.long()
+                classification_loss = self._focal_loss(
+                    metaphor_logits, metaphor_labels, self.metaphor_weights
                 )
                 loss = classification_loss + self.boundary_loss_weight * boundary_loss
             return AMDNOutput(
@@ -483,11 +543,15 @@ class AMDN(nn.Module):
         sentiment_logits, intensity_logits = self.task_head(fused_features)
         loss = None
         if sentiment_labels is not None and intensity_labels is not None:
-            sentiment_loss = F.cross_entropy(sentiment_logits, sentiment_labels.long())
-            intensity_loss = F.cross_entropy(intensity_logits, intensity_labels.long())
+            sentiment_loss = self._focal_loss(sentiment_logits, sentiment_labels, self.sentiment_weights)
+            intensity_loss = self._focal_loss(intensity_logits, intensity_labels, self.intensity_weights)
+            joint_logits = (sentiment_logits.unsqueeze(2) + intensity_logits.unsqueeze(1)).reshape(-1, 9)
+            joint_labels = sentiment_labels.long() * 3 + intensity_labels.long()
+            joint_loss = self._focal_loss(joint_logits, joint_labels, self.joint_weights)
             loss = (
                 sentiment_loss
                 + self.intensity_loss_weight * intensity_loss
+                + self.task2_joint_loss_weight * joint_loss
                 + self.boundary_loss_weight * boundary_loss
             )
         return AMDNOutput(

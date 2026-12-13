@@ -73,6 +73,32 @@ polarity and intensity logits. The optional label arguments use zero-based class
 indices; subtract one from the CSV polarity and intensity labels before passing
 them to the model. Metaphor labels are unchanged.
 
+## Training objective
+
+Use `gap_mode="absolute"` for the anchor-relative discrepancies in the paper.
+Inference needs no labels or loss configuration. Before passing batch labels,
+call `configure_loss` once with **all training labels**, not a minibatch or the
+evaluation split. Repeat this when resuming training: class weights are not
+stored in checkpoints. For example, with zero-based 1-D integer tensors:
+
+```python
+task1_model.configure_loss(
+    metaphor_labels=train_metaphor, class_weight_power=0.3898648271045586,
+    label_smoothing=0.060147885733407826, focal_gamma=1.5815707429576231,
+)
+task2_model.configure_loss(
+    sentiment_labels=train_sentiment, intensity_labels=train_intensity,
+    class_weight_power=0.3909125462401204, label_smoothing=0.1418588404325908,
+    focal_gamma=0.48744227790345185, task2_joint_loss_weight=0.6099571917412488,
+)
+```
+
+The returned `loss` uses class-weighted focal cross-entropy with label smoothing
+and the interval penalty. Task 2 adds a joint loss over the nine sums of polarity
+and intensity logits. Its class weights come from observed training pairs, not
+from multiplying marginal weights. The constructor controls `boundary_loss_weight`
+and `intensity_loss_weight` separately.
+
 ## Dataset Labels
 
 The manifests contain `language`, `picture`, `image_path`, `是否有隐喻`,
